@@ -39,6 +39,10 @@ local CONFIG = {
     ANTI_CUFF          = false,       -- dá /re sozinho quando algemado
     CUFF_KEYWORDS = { "cuff", "algema", "shackle" },       -- nomes de objetos/atributos que indicam algema
     CUFF_IGNORE   = { "load", "done", "ready", "cooldown" }, -- nomes com essas palavras são ignorados
+    CUFF_TOOL     = "",               -- nome do item da algema (vazio = acha pelas palavras da algema)
+    PULL_CLICKS   = 5,                -- cliques no alvo ao puxar
+    PULL_WAIT     = 1.2,              -- segundos ao todo ao lado do alvo
+    PULL_BACK_TO_TARGET = false,      -- true: volta p/ onde o alvo estava (padrão: onde você estava)
 
     -- Movimento
     CLICK_TP      = false,            -- Click TP ligado/desligado
@@ -68,9 +72,10 @@ local CONFIG = {
 
     -- Jogo e menu
     GAME_TAB_NAME     = "Rovibes",    -- nome da aba exclusiva do jogo
-    ROVIBES_PLACE_IDS = { 6808306281 }, -- PlaceId/UniverseId do Ro-vibes (o nome muda conforme o idioma da conta)
+    ROVIBES_PLACE_IDS = { 6808306281, 113570155183760, 10604516070 }, -- PlaceId/UniverseId do Ro-vibes (lobby, apartamento, universo)
     FORCE_ROVIBES     = false,        -- força o modo Rovibes se a detecção falhar
     MENU_KEY          = "RightShift", -- tecla que mostra/esconde o menu
+    HOTKEYS           = {},           -- atalhos: { walk = "KeyName", ... } (editáveis no menu)
 }
 
 ----------------------------------------------------------------
@@ -210,8 +215,8 @@ local function activateTool(tool)
 end
 
 -- clique real no meio da tela (jogos que ouvem o mouse em vez de Tool.Activated)
-local function clickScreen()
-    if typeof(mouse1click) == "function" then pcall(mouse1click) end
+local function clickScreen(centerOnly)
+    if not centerOnly and typeof(mouse1click) == "function" then pcall(mouse1click) end
     pcall(function()
         local vim = game:GetService("VirtualInputManager")
         local vp  = workspace.CurrentCamera.ViewportSize
@@ -577,6 +582,122 @@ table.insert(killHooks, function()
 end)
 
 ----------------------------------------------------------------
+-- PUXAR NA ALGEMA (Ro-vibes): vai até o alvo, clica com a algema e volta
+----------------------------------------------------------------
+local pullHook          -- o menu define: mostra o estado
+local pulling = false
+local pullNick = ""     -- alvo atual (o menu atualiza)
+
+local function pullLog(msg, bad)
+    _print("[Puxar] " .. msg)
+    if pullHook then pullHook(msg, bad) end
+end
+
+local function findCuffTool()
+    local want = CONFIG.CUFF_TOOL:lower()
+    local function match(t)
+        if not t:IsA("Tool") then return false end
+        if want ~= "" then return t.Name:lower() == want end
+        return isCuffName(t.Name)
+    end
+    for _, holder in ipairs({ char(), player:FindFirstChildOfClass("Backpack") }) do
+        if holder then
+            for _, t in ipairs(holder:GetChildren()) do
+                if match(t) then return t end
+            end
+        end
+    end
+end
+
+-- acha um jogador pelo nick/apelido (aceita só um pedaço)
+local function findPlayer(q)
+    q = (q or ""):gsub("%s+", ""):lower()
+    if q == "" then return end
+    local partial
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local n, d = p.Name:lower(), p.DisplayName:lower()
+            if n == q or d == q then return p end
+            if not partial and (n:find(q, 1, true) or d:find(q, 1, true)) then partial = p end
+        end
+    end
+    return partial
+end
+
+local function pullPlayer(target)
+    if pulling then return pullLog("Já estou puxando alguém", true) end
+    if not target or target.Parent ~= Players then return pullLog("Escolha um jogador que esteja no servidor", true) end
+    local myRoot, tRoot = root(char()), root(target.Character)
+    if not (myRoot and humanoid(char()) and tRoot) then return pullLog("Sem personagem (seu ou do alvo)", true) end
+    local tool = findCuffTool()
+    if not tool then return pullLog("Item da algema não encontrado (ajuste \"Item da algema\")", true) end
+
+    pulling = true
+    task.spawn(function()
+        local home = myRoot.CFrame
+        local targetHome = tRoot.CFrame
+        local ok, err = pcall(function()
+            equipTool(tool)
+            task.wait(0.2)
+            local clicks = math.max(1, math.floor(CONFIG.PULL_CLICKS))
+            for _ = 1, clicks do
+                if not alive then break end
+                local mine, theirs = root(char()), root(target.Character)
+                if not (mine and theirs) then error("alvo ou você sem personagem") end
+                mine.CFrame = theirs.CFrame * CFrame.new(0, 0, 2.5)
+                mine.AssemblyLinearVelocity = Vector3.zero
+                local cam = workspace.CurrentCamera
+                if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, theirs.Position) end
+                activateTool(tool)
+                clickScreen(true)
+                task.wait(CONFIG.PULL_WAIT / clicks)
+            end
+        end)
+        local mine = root(char())
+        if mine then
+            mine.CFrame = CONFIG.PULL_BACK_TO_TARGET and targetHome or home
+            mine.AssemblyLinearVelocity = Vector3.zero
+        end
+        pulling = false
+        if ok then
+            pullLog("Puxou " .. target.Name .. " e voltou", false)
+        else
+            pullLog("Falhou: " .. tostring(err), true)
+        end
+    end)
+end
+
+----------------------------------------------------------------
+-- ATALHOS (hotkeys): ligam funções sem abrir o menu
+----------------------------------------------------------------
+local function flipper(key, title)
+    return function()
+        CONFIG[key] = not CONFIG[key]
+        return title .. ": " .. (CONFIG[key] and "ON" or "OFF")
+    end
+end
+
+local hotkeyActions = {
+    { id = "walk",     label = "Walk Speed",         run = flipper("WALKSPEED_ON", "Walk Speed") },
+    { id = "clicktp",  label = "Click TP",           run = flipper("CLICK_TP", "Click TP") },
+    { id = "antiafk",  label = "Anti AFK",           run = flipper("ANTI_AFK", "Anti AFK") },
+    { id = "antifling", label = "Anti Fling",        run = flipper("ANTI_FLING", "Anti Fling"), rovibes = true },
+    { id = "anticuff", label = "Anti Algema (/re)",  run = flipper("ANTI_CUFF", "Anti Algema"), rovibes = true },
+    { id = "auto",     label = "Auto ao morrer",     rovibes = true, run = function()
+        autoEnabled = not autoEnabled
+        return "Auto ao morrer: " .. (autoEnabled and "ON" or "OFF")
+    end },
+    { id = "runnow",   label = "Copiar avatar agora", rovibes = true, run = function()
+        task.spawn(doRoutine)
+        return "Copiando avatar..."
+    end },
+    { id = "pull",     label = "Puxar na algema",    rovibes = true, run = function()
+        pullPlayer(findPlayer(pullNick))
+        return "Puxar: " .. (pullNick ~= "" and pullNick or "sem alvo")
+    end },
+}
+
+----------------------------------------------------------------
 -- SERVIDORES
 ----------------------------------------------------------------
 -- função de request do executor (varia entre executores)
@@ -612,7 +733,7 @@ local function joinServer(jobId)
 end
 
 ----------------------------------------------------------------
--- ARQUIVOS (favoritos + tecla do menu, se o executor tiver writefile)
+-- ARQUIVOS (favoritos + tecla do menu + atalhos, se o executor tiver writefile)
 ----------------------------------------------------------------
 local FAV_FILE, SETTINGS_FILE = "AvatarHub_favoritos.json", "AvatarHub_config.json"
 local favorites = {}
@@ -636,14 +757,20 @@ for _, n in ipairs(readJson(FAV_FILE) or {}) do
     if typeof(n) == "string" then table.insert(favorites, n) end
 end
 do
+    local function validKey(k)
+        return typeof(k) == "string" and pcall(function() return Enum.KeyCode[k] end)
+    end
     local cfg = readJson(SETTINGS_FILE)
-    if cfg and typeof(cfg.MENU_KEY) == "string" and Enum.KeyCode[cfg.MENU_KEY] then
-        CONFIG.MENU_KEY = cfg.MENU_KEY
+    if cfg and validKey(cfg.MENU_KEY) then CONFIG.MENU_KEY = cfg.MENU_KEY end
+    if cfg and typeof(cfg.HOTKEYS) == "table" then
+        for id, k in pairs(cfg.HOTKEYS) do
+            if typeof(id) == "string" and validKey(k) then CONFIG.HOTKEYS[id] = k end
+        end
     end
 end
 
 local function saveFavorites() writeJson(FAV_FILE, favorites) end
-local function saveSettings()  writeJson(SETTINGS_FILE, { MENU_KEY = CONFIG.MENU_KEY }) end
+local function saveSettings()  writeJson(SETTINGS_FILE, { MENU_KEY = CONFIG.MENU_KEY, HOTKEYS = CONFIG.HOTKEYS }) end
 
 local function hasFavorite(name)
     for i, n in ipairs(favorites) do
@@ -807,7 +934,7 @@ end
 local function buildTag(head, userId, platform)
     local owner = isOwner(userId)
     local gui = new("BillboardGui", { Name = "KaosTag", Adornee = head, Size = UDim2.new(0, 170, 0, 40),
-        StudsOffsetWorldSpace = Vector3.new(0, 3.3, 0), MaxDistance = 120, LightInfluence = 0, Active = false }, head)
+        StudsOffsetWorldSpace = Vector3.new(0, 2.1, 0), MaxDistance = 120, LightInfluence = 0, Active = false }, head)
     gui:SetAttribute("sig", (owner and "o" or "u") .. platform)
 
     local row = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0) }, gui)
@@ -961,10 +1088,25 @@ local function buildMenu()
     local refreshers, logLabels = {}, {}
     local function refreshAll() for _, f in ipairs(refreshers) do f() end end
     local nickBox, runNow, loadServers, renderFavs, showPage, renderPlayers, setRvSub
+    local gameInfoLbl, pullBox, toast
+    local iAmOwner = isOwner(player.UserId) -- a aba Owner só existe para os donos
     local capturingKey = false
     local rovibesOnly = {} -- elementos que só aparecem no Ro-vibes
     local rvName           -- nome do jogo na aba exclusiva
     local gameIcon = "rbxthumb://type=GameIcon&id=" .. game.GameId .. "&w=150&h=150"
+
+    -- aviso rápido no topo (feedback dos atalhos com o menu fechado)
+    local toastLbl = new("TextLabel", { Size = UDim2.new(0, 240, 0, 30), Position = UDim2.new(0.5, -120, 0, 20),
+        BackgroundColor3 = C.panel, TextColor3 = C.text, Font = FONTB, TextSize = 13, BorderSizePixel = 0,
+        Visible = false, ZIndex = 50 }, gui)
+    round(toastLbl, 8); stroke(toastLbl, C.accent)
+    local toastId = 0
+    toast = function(msg)
+        toastId += 1
+        local mine = toastId
+        toastLbl.Text, toastLbl.Visible = msg, true
+        task.delay(1.4, function() if toastId == mine then toastLbl.Visible = false end end)
+    end
 
     local function useNick(name)
         CONFIG.TARGET_NICK = name
@@ -1154,7 +1296,7 @@ local function buildMenu()
     end
 
     -- linha de configuração (título + descrição + caixa de valor)
-    local function settingRow(target, title, desc, key, numeric)
+    local function settingRow(target, title, desc, key, numeric, allowEmpty)
         local p = panel(target, 54)
         label(p, title, 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -190, 0, 16))
         label(p, desc, 10, C.muted, FONT, UDim2.new(0, 16, 0, 29), UDim2.new(1, -190, 0, 14))
@@ -1165,7 +1307,7 @@ local function buildMenu()
                 if n and n >= 0 then CONFIG[key] = n end
             else
                 local t = tb.Text:gsub("^%s+", ""):gsub("%s+$", "")
-                if t ~= "" then CONFIG[key] = t end
+                if t ~= "" or allowEmpty then CONFIG[key] = t end
             end
             tb.Text = tostring(CONFIG[key])
         end)
@@ -1300,9 +1442,9 @@ local function buildMenu()
         UDim2.new(0, 68, 0, 34), UDim2.new(1, -80, 0, 14))
 
     -- sub-abas: Auto Avatar | Proteção
-    local subBar = grid(rvPage, 2, 34)
+    local subBar = grid(rvPage, 3, 34)
     local subBtns = {}
-    for _, def in ipairs({ { "avatar", "Auto Avatar" }, { "prot", "Proteção" } }) do
+    for _, def in ipairs({ { "avatar", "Auto Avatar" }, { "prot", "Proteção" }, { "pull", "Puxar" } }) do
         local b = ordered(button(subBar, def[2], C.panel, nil, nil, 12, 9))
         subBtns[def[1]] = { btn = b, stroke = stroke(b) }
         b.MouseButton1Click:Connect(function() setRvSub(def[1]) end)
@@ -1316,9 +1458,10 @@ local function buildMenu()
     end
     local av   = section(rvPage) -- conteúdo do Auto Avatar
     local prot = section(rvPage) -- conteúdo da Proteção
+    local pu   = section(rvPage) -- conteúdo do Puxar na algema
 
     setRvSub = function(key)
-        av.Visible, prot.Visible = (key == "avatar"), (key == "prot")
+        av.Visible, prot.Visible, pu.Visible = (key == "avatar"), (key == "prot"), (key == "pull")
         for k, sb in pairs(subBtns) do
             local active = (k == key)
             sb.btn.BackgroundColor3 = active and C.accentDim or C.panel
@@ -1507,6 +1650,42 @@ local function buildMenu()
         UDim2.new(0, 16, 0, 66), UDim2.new(1, -32, 0, 14))
 
     ------------------------------------------------------------
+    -- PÁGINA: ROVIBES > PUXAR NA ALGEMA
+    ------------------------------------------------------------
+    local pullPanel = panel(pu, 118)
+    label(pullPanel, "Alvo", 12, C.text, FONTB, UDim2.new(0, 16, 0, 12), UDim2.new(1, -32, 0, 16))
+    label(pullPanel, "Vai até o alvo, clica com a algema na mão e volta", 10, C.muted, FONT,
+        UDim2.new(0, 16, 0, 30), UDim2.new(1, -32, 0, 12))
+    pullBox = textBox(pullPanel, "", UDim2.new(1, -150, 0, 32), UDim2.new(0, 16, 0, 52), 13)
+    pullBox.PlaceholderText = "nick do alvo (ou parte dele)"
+    new("UIPadding", { PaddingLeft = UDim.new(0, 10) }, pullBox)
+    pullBox:GetPropertyChangedSignal("Text"):Connect(function() pullNick = pullBox.Text end)
+    local pullGo = button(pullPanel, "Puxar", C.accent, UDim2.new(0, 110, 0, 32), UDim2.new(1, -126, 0, 52), 12)
+    stroke(pullGo, C.accent)
+    pullGo.MouseButton1Click:Connect(function()
+        pullBox:ReleaseFocus()
+        pullPlayer(findPlayer(pullNick))
+    end)
+    local pullLbl = label(pullPanel, "Nada executado ainda.", 10, C.muted, FONT, UDim2.new(0, 16, 0, 92), UDim2.new(1, -32, 0, 14))
+    pullHook = function(msg, bad)
+        pullLbl.Text = msg
+        pullLbl.TextColor3 = bad and C.bad or C.ok
+    end
+
+    toggleTile(grid(pu, 2, 56), "Voltar onde o alvo estava", function() return CONFIG.PULL_BACK_TO_TARGET end,
+        function(v) CONFIG.PULL_BACK_TO_TARGET = v end)
+    settingRow(pu, "Item da algema", "Vazio = acha pelas palavras da algema", "CUFF_TOOL", false, true)
+    settingRow(pu, "Cliques no alvo", "Quantas vezes clica com a algema", "PULL_CLICKS", true)
+    settingRow(pu, "Tempo ao lado do alvo", "Segundos no total antes de voltar", "PULL_WAIT", true)
+
+    local pullInfo = panel(pu, 78)
+    label(pullInfo, "COMO USAR", 9, C.accent, FONTB, UDim2.new(0, 16, 0, 12), UDim2.new(1, -32, 0, 12))
+    label(pullInfo, "Digite o nick ou use \"Puxar na algema\" na lista do Stalk.", 10, C.muted, FONT,
+        UDim2.new(0, 16, 0, 30), UDim2.new(1, -32, 0, 14))
+    label(pullInfo, "Dá para ligar um atalho em Configurações > Atalhos.", 10, C.muted, FONT,
+        UDim2.new(0, 16, 0, 48), UDim2.new(1, -32, 0, 14))
+
+    ------------------------------------------------------------
     -- PÁGINA: STALK
     ------------------------------------------------------------
     local sk = newPage("stalk", "Stalk", "Jogadores online neste servidor.")
@@ -1641,7 +1820,7 @@ local function buildMenu()
             local expanded = (selected == p) and not isMe
 
             local row = new("Frame", { BackgroundColor3 = expanded and C.panel2 or C.panel,
-                Size = UDim2.new(1, 0, 0, expanded and (isRovibes and 182 or 140) or 48), BorderSizePixel = 0,
+                Size = UDim2.new(1, 0, 0, expanded and (isRovibes and 224 or 140) or 48), BorderSizePixel = 0,
                 LayoutOrder = i, ClipsDescendants = true }, skList)
             round(row, 10); stroke(row, expanded and C.accent or C.line)
 
@@ -1697,6 +1876,12 @@ local function buildMenu()
                     local useBtn2  = fnBtn("Usar nick", 0, 2, C.panel)
                     local copyBtn2 = fnBtn("Copiar avatar", 1, 2, C.panel)
                     stroke(useBtn2); stroke(copyBtn2)
+                    local pullBtn2 = fnBtn("Puxar na algema", 0, 3, C.accentDim)
+                    pullBtn2.MouseButton1Click:Connect(function()
+                        pullBox.Text = p.Name
+                        pullPlayer(p)
+                        refreshDetail("Puxando " .. p.Name .. "...")
+                    end)
                     useBtn2.MouseButton1Click:Connect(function()
                         useNick(p.Name); refreshDetail("Nick definido como alvo")
                     end)
@@ -1920,40 +2105,6 @@ local function buildMenu()
     settingRow(cfg, "Tempo limite", "Segundos esperando a caixa de texto", "TIMEOUT", true)
     settingRow(cfg, "Intervalo de tentativas", "Segundos entre cada clique", "RETRY_EVERY", true)
 
-    -- tags acima da cabeça e detecção do jogo
-    local tagGrid = grid(cfg, 2, 56)
-    toggleTile(tagGrid, "Mostrar tags", function() return CONFIG.SHOW_TAGS end, function(v) CONFIG.SHOW_TAGS = v end)
-    toggleTile(tagGrid, "Aparecer p/ outros", function() return CONFIG.SHARE_PRESENCE end,
-        function(v) CONFIG.SHARE_PRESENCE = v end)
-    toggleTile(tagGrid, "Forçar aba Rovibes", function() return CONFIG.FORCE_ROVIBES end,
-        function(v) CONFIG.FORCE_ROVIBES = v; recomputeGame() end)
-    settingRow(cfg, "URL de presença", "Firebase Realtime DB: mostra as tags de outros usuários", "PRESENCE_URL", false)
-
-    local presRow = panel(cfg, 54)
-    label(presRow, "Presença", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -32, 0, 16))
-    local presLbl = label(presRow, "Aguardando...", 10, C.muted, FONT, UDim2.new(0, 16, 0, 29), UDim2.new(1, -32, 0, 14))
-    presenceHook = function(text, bad)
-        presLbl.Text = text
-        presLbl.TextColor3 = bad and C.bad or C.muted
-    end
-
-    local gameRow = panel(cfg, 54)
-    label(gameRow, "Jogo detectado", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -32, 0, 16))
-    local gameInfoLbl = label(gameRow, "Carregando...", 10, C.muted, FONT, UDim2.new(0, 16, 0, 29), UDim2.new(1, -32, 0, 14))
-
-    local idRow = panel(cfg, 54)
-    label(idRow, "Seu UserId", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -190, 0, 16))
-    label(idRow, "Coloque em OWNER_IDS no CONFIG (mais seguro que o nome)", 10, C.muted, FONT,
-        UDim2.new(0, 16, 0, 29), UDim2.new(1, -190, 0, 14))
-    local idBtn = button(idRow, tostring(player.UserId), C.accentDim, UDim2.new(0, 140, 0, 30),
-        UDim2.new(1, -156, 0.5, -15), 11)
-    stroke(idBtn, C.accent)
-    idBtn.MouseButton1Click:Connect(function()
-        if typeof(setclipboard) == "function" then pcall(setclipboard, tostring(player.UserId)) end
-        idBtn.Text = "Copiado!"
-        task.delay(1.5, function() idBtn.Text = tostring(player.UserId) end)
-    end)
-
     local keyRow = panel(cfg, 54)
     label(keyRow, "Tecla do menu", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -190, 0, 16))
     label(keyRow, "Clique e aperte a nova tecla (Esc cancela)", 10, C.muted, FONT,
@@ -1977,6 +2128,35 @@ local function buildMenu()
         end)
     end)
 
+    -- atalhos: teclas que ligam funções sem abrir o menu
+    ordered(label(cfg, "ATALHOS (clique e aperte a tecla, Esc limpa)", 9, C.accent, FONTB, nil, UDim2.new(1, 0, 0, 14)))
+    for _, act in ipairs(hotkeyActions) do
+        local row = panel(cfg, 44)
+        if act.rovibes then table.insert(rovibesOnly, row) end
+        label(row, act.label, 12, C.text, FONTB, UDim2.new(0, 16, 0, 14), UDim2.new(1, -190, 0, 16))
+        local kb = button(row, CONFIG.HOTKEYS[act.id] or "Nenhuma", C.panel2, UDim2.new(0, 140, 0, 28),
+            UDim2.new(1, -156, 0.5, -14), 11)
+        stroke(kb)
+        kb.MouseButton1Click:Connect(function()
+            if capturingKey then return end
+            capturingKey = true
+            kb.Text = "Aperte uma tecla..."
+            local conn
+            conn = UserInputService.InputBegan:Connect(function(input)
+                if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+                conn:Disconnect()
+                if input.KeyCode == Enum.KeyCode.Escape then
+                    CONFIG.HOTKEYS[act.id] = nil
+                elseif input.KeyCode ~= Enum.KeyCode.Unknown then
+                    CONFIG.HOTKEYS[act.id] = input.KeyCode.Name
+                end
+                saveSettings()
+                kb.Text = CONFIG.HOTKEYS[act.id] or "Nenhuma"
+                task.defer(function() capturingKey = false end)
+            end)
+        end)
+    end
+
     local killRow = panel(cfg, 54)
     label(killRow, "Matar script", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -190, 0, 16))
     label(killRow, "Desliga tudo e remove o menu (útil para testar)", 10, C.muted, FONT,
@@ -1984,6 +2164,46 @@ local function buildMenu()
     local killBtn = button(killRow, "Matar script", C.blood, UDim2.new(0, 140, 0, 30), UDim2.new(1, -156, 0.5, -15))
     stroke(killBtn, C.accent)
     killBtn.MouseButton1Click:Connect(killScript)
+
+    ------------------------------------------------------------
+    -- PÁGINA: OWNER (só aparece para quem está na lista de donos)
+    ------------------------------------------------------------
+    if iAmOwner then
+        local ownerPage = newPage("owner", "Owner", "Opções exclusivas dos donos do script.")
+        -- tags acima da cabeça e detecção do jogo
+        local tagGrid = grid(ownerPage, 2, 56)
+        toggleTile(tagGrid, "Mostrar tags", function() return CONFIG.SHOW_TAGS end, function(v) CONFIG.SHOW_TAGS = v end)
+        toggleTile(tagGrid, "Aparecer p/ outros", function() return CONFIG.SHARE_PRESENCE end,
+            function(v) CONFIG.SHARE_PRESENCE = v end)
+        toggleTile(tagGrid, "Forçar aba Rovibes", function() return CONFIG.FORCE_ROVIBES end,
+            function(v) CONFIG.FORCE_ROVIBES = v; recomputeGame() end)
+        settingRow(ownerPage, "URL de presença", "Firebase Realtime DB: mostra as tags de outros usuários", "PRESENCE_URL", false)
+
+        local presRow = panel(ownerPage, 54)
+        label(presRow, "Presença", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -32, 0, 16))
+        local presLbl = label(presRow, "Aguardando...", 10, C.muted, FONT, UDim2.new(0, 16, 0, 29), UDim2.new(1, -32, 0, 14))
+        presenceHook = function(text, bad)
+            presLbl.Text = text
+            presLbl.TextColor3 = bad and C.bad or C.muted
+        end
+
+        local gameRow = panel(ownerPage, 54)
+        label(gameRow, "Jogo detectado", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -32, 0, 16))
+        gameInfoLbl = label(gameRow, "Carregando...", 10, C.muted, FONT, UDim2.new(0, 16, 0, 29), UDim2.new(1, -32, 0, 14))
+
+        local idRow = panel(ownerPage, 54)
+        label(idRow, "Seu UserId", 12, C.text, FONTB, UDim2.new(0, 16, 0, 10), UDim2.new(1, -190, 0, 16))
+        label(idRow, "Coloque em OWNER_IDS no CONFIG (mais seguro que o nome)", 10, C.muted, FONT,
+            UDim2.new(0, 16, 0, 29), UDim2.new(1, -190, 0, 14))
+        local idBtn = button(idRow, tostring(player.UserId), C.accentDim, UDim2.new(0, 140, 0, 30),
+            UDim2.new(1, -156, 0.5, -15), 11)
+        stroke(idBtn, C.accent)
+        idBtn.MouseButton1Click:Connect(function()
+            if typeof(setclipboard) == "function" then pcall(setclipboard, tostring(player.UserId)) end
+            idBtn.Text = "Copiado!"
+            task.delay(1.5, function() idBtn.Text = tostring(player.UserId) end)
+        end)
+    end
 
     ------------------------------------------------------------
     -- NAVEGAÇÃO + BUSCA
@@ -2005,8 +2225,10 @@ local function buildMenu()
         Size = UDim2.new(1, -16, 0, 200) }, side)
     new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, navList)
 
-    for i, def in ipairs({ { "home", "Início" }, { "rovibes", CONFIG.GAME_TAB_NAME }, { "stalk", "Stalk" },
-        { "movement", "Movement" }, { "config", "Configurações" } }) do
+    local navDefs = { { "home", "Início" }, { "rovibes", CONFIG.GAME_TAB_NAME }, { "stalk", "Stalk" },
+        { "movement", "Movement" }, { "config", "Configurações" } }
+    if iAmOwner then table.insert(navDefs, { "owner", "Owner" }) end
+    for i, def in ipairs(navDefs) do
         local isGame = (def[1] == "rovibes")
         local b = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
             BackgroundColor3 = C.accentDim, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 34),
@@ -2043,11 +2265,11 @@ local function buildMenu()
         { "Intervalo de tentativas", "Tempo entre cliques",                "config" },
         { "Tecla do menu",           "Muda a tecla que abre o menu",       "config" },
         { "Matar script",            "Desliga tudo e remove o menu",       "config" },
-        { "Mostrar tags",            "Tag acima da cabeça (PC/celular)",   "config" },
-        { "Aparecer p/ outros",      "Avisa que você usa o script",        "config" },
-        { "Forçar aba Rovibes",      "Mostra a aba mesmo sem detectar",    "config" },
-        { "URL de presença",         "Servidor que compartilha as tags",   "config" },
-        { "Seu UserId",              "ID para a lista de donos",           "config" },
+        { "Mostrar tags",            "Tag acima da cabeça (PC/celular)",   "owner" },
+        { "Aparecer p/ outros",      "Avisa que você usa o script",        "owner" },
+        { "Forçar aba Rovibes",      "Mostra a aba mesmo sem detectar",    "owner" },
+        { "URL de presença",         "Servidor que compartilha as tags",   "owner" },
+        { "Seu UserId",              "ID para a lista de donos",           "owner" },
         { "Copiar servidor",         "Copia o JobId do servidor",          "home" },
         { "Servidores",              "Lista de servidores, ping e rejoin", "servers" },
         { "Rejoin",                  "Entrar de novo no servidor",         "servers" },
@@ -2061,6 +2283,8 @@ local function buildMenu()
         { "Anti Fling",              "Bloqueia fling de outros jogadores", "rovibes", "prot" },
         { "Anti Algema",             "Dá /re quando você é algemado",      "rovibes", "prot" },
         { "Palavras da algema",      "Ajusta a detecção de algema",        "rovibes", "prot" },
+        { "Puxar na algema",         "TP no alvo, clica com a algema, volta", "rovibes", "pull" },
+        { "Atalhos (hotkeys)",       "Teclas p/ ligar funções sem o menu", "config" },
     }
 
     local function rebuildResults(q)
@@ -2073,7 +2297,7 @@ local function buildMenu()
 
         local found = 0
         for _, f in ipairs(features) do
-            if (f[3] ~= "rovibes" or isRovibes)
+            if (f[3] ~= "rovibes" or isRovibes) and (f[3] ~= "owner" or iAmOwner)
                 and (f[1]:lower():find(q, 1, true) or f[2]:lower():find(q, 1, true)) then
                 found += 1
                 local b = ordered(new("TextButton", { Text = "", AutoButtonColor = true, BackgroundColor3 = C.panel,
@@ -2147,6 +2371,14 @@ local function buildMenu()
         if not processed and not capturingKey and input.KeyCode.Name == CONFIG.MENU_KEY then
             main.Visible = not main.Visible
         end
+        if processed or capturingKey then return end
+        for _, act in ipairs(hotkeyActions) do
+            if CONFIG.HOTKEYS[act.id] == input.KeyCode.Name and (not act.rovibes or isRovibes) then
+                local msg = act.run()
+                refreshAll()
+                if msg then toast(msg) end
+            end
+        end
     end)
 
     drips(main, 54, 5, 14, 5, 42) -- gotas por cima do conteúdo (não bloqueiam cliques)
@@ -2160,8 +2392,10 @@ local function buildMenu()
             local name = gameInfo.name or "Jogo atual"
             gameName.Text, rvName.Text = name, name
         end
-        gameInfoLbl.Text = ("%s | PlaceId %d | GameId %d | Rovibes: %s"):format(
-            gameInfo.name or "carregando...", game.PlaceId, game.GameId, isRovibes and "sim" or "não")
+        if gameInfoLbl then
+            gameInfoLbl.Text = ("%s | PlaceId %d | GameId %d | Rovibes: %s"):format(
+                gameInfo.name or "carregando...", game.PlaceId, game.GameId, isRovibes and "sim" or "não")
+        end
         renderPlayers()
         if not isRovibes and currentPage == "rovibes" then showPage("home") end
     end
